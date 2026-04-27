@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from __future__ import annotations
+
 import argparse
 import re
 import sys
@@ -37,7 +39,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Create cropped superimposed subpanels from EVOS channel images "
-            "(d1-d3 overlays at 50%% opacity on d4), with a white scale bar."
+            "(d1-d3 overlays at 50%% opacity on d4), with a white scale bar. "
+            "Per-channel files are chosen with Plate_R (raw) preferred over Plate_D "
+            "(display); Plate_M (merged) exports are ignored."
         )
     )
     parser.add_argument("-W", type=int, required=True, help="Subpanel width in pixels")
@@ -154,8 +158,32 @@ def default_output_name(width: int, height: int, x: int, y: int, scale_um: float
     return f"W{width}_H{height}_{x}-{y}_SB{scale_part}.tif"
 
 
-def collect_channels(folder: Path) -> dict:
-    channels = {}
+def parse_evos_tif_name(low_name: str) -> tuple[str, str] | None:
+    """
+    Parse EVOS export stem: channel d0–d4 at end, and Plate_R / Plate_D / Plate_M
+    (raw / display / merged). Returns (d_index, modality) with modality in
+    {'r','d','m'}; legacy names without a plate token are treated as display ('d').
+    """
+    m_ch = re.search(r"(d[0-4])(?:\.[^.]+)?$", low_name)
+    if not m_ch:
+        return None
+    dn = m_ch.group(1)
+    m_plate = re.search(r"_plate_([dmr])_", low_name)
+    if m_plate:
+        mod = m_plate.group(1).lower()
+    else:
+        mod = "d"
+    return dn, mod
+
+
+def collect_channels(folder: Path) -> dict[str, Path]:
+    """
+    One Path per d0–d4: prefer Plate_R (raw) over Plate_D (display) for the same
+    channel. Files with Plate_M (merged false-color stack) are ignored here so
+    per-channel overlays use only raw/display single-channel exports.
+    """
+    rank = {"r": 0, "d": 1}
+    buckets: dict[str, list[tuple[int, str, Path]]] = {}
     for tif in folder.iterdir():
         if not tif.is_file():
             continue
@@ -163,10 +191,55 @@ def collect_channels(folder: Path) -> dict:
         if suffix not in (".tif", ".tiff"):
             continue
         low_name = tif.name.lower()
-        channel_match = re.search(r"(d[0-4])(?:\.[^.]+)?$", low_name)
-        if channel_match:
-            channels[channel_match.group(1)] = tif
-    return channels
+        parsed = parse_evos_tif_name(low_name)
+        if not parsed:
+            continue
+        dn, mod = parsed
+        if mod == "m":
+            continue
+        buckets.setdefault(dn, []).append((rank.get(mod, 1), tif.name.lower(), tif))
+
+    out: dict[str, Path] = {}
+    for dn, items in buckets.items():
+        items.sort(key=lambda t: (t[0], t[1]))
+        out[dn] = items[0][2]
+    return out
+
+
+def build_composite_rgb(
+    folder: Path, d3_color: tuple[int, int, int]
+) -> tuple[Image.Image, int]:
+    """
+    Build the full d4 + d1–d3 blend (same as process_folder before crop).
+    Raises ValueError if required channels are missing.
+    """
+    channels = collect_channels(folder)
+    if "d4" not in channels:
+        raise ValueError(f"missing d4 in {folder}")
+    if not any(channels.get(k) for k in ("d1", "d2", "d3")):
+        raise ValueError(f"missing all d1/d2/d3 overlays in {folder}")
+
+    mag = detect_magnification(folder.name)
+
+    base = Image.open(channels["d4"]).convert("L")
+    base = ImageOps.autocontrast(base).convert("RGB")
+
+    composite = base
+    for channel_name in ("d1", "d2", "d3"):
+        if channel_name not in channels:
+            continue
+        overlay_path = channels[channel_name]
+        overlay = Image.open(overlay_path).convert("L")
+        overlay = auto_tune_brightness_contrast(overlay)
+        if channel_name == "d1":
+            overlay_rgb = colorize_gray(overlay, (255, 0, 0))
+        elif channel_name == "d2":
+            overlay_rgb = colorize_gray(overlay, (0, 255, 0))
+        else:
+            overlay_rgb = colorize_gray(overlay, d3_color)
+        composite = Image.blend(composite, overlay_rgb, alpha=0.5)
+
+    return composite, mag
 
 
 def add_scale_bar(panel: Image.Image, scale_um: float, mag: int) -> Image.Image:
@@ -213,35 +286,11 @@ def process_folder(
     output_name: str,
     d3_color: tuple[int, int, int],
 ) -> bool:
-    channels = collect_channels(folder)
-    if "d4" not in channels:
-        print(f"ERROR: missing d4 in {folder}")
+    try:
+        composite, mag = build_composite_rgb(folder, d3_color)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
         return False
-
-    overlay_paths = [channels[k] for k in ("d1", "d2", "d3") if k in channels]
-    if not overlay_paths:
-        print(f"ERROR: missing all d1/d2/d3 overlays in {folder}")
-        return False
-
-    mag = detect_magnification(folder.name)
-
-    base = Image.open(channels["d4"]).convert("L")
-    base = ImageOps.autocontrast(base).convert("RGB")
-
-    composite = base
-    for channel_name in ("d1", "d2", "d3"):
-        if channel_name not in channels:
-            continue
-        overlay_path = channels[channel_name]
-        overlay = Image.open(overlay_path).convert("L")
-        overlay = auto_tune_brightness_contrast(overlay)
-        if channel_name == "d1":
-            overlay_rgb = colorize_gray(overlay, (255, 0, 0))
-        elif channel_name == "d2":
-            overlay_rgb = colorize_gray(overlay, (0, 255, 0))
-        else:
-            overlay_rgb = colorize_gray(overlay, d3_color)
-        composite = Image.blend(composite, overlay_rgb, alpha=0.5)
 
     if x < 0 or y < 0 or width <= 0 or height <= 0:
         raise ValueError("W/H must be > 0 and X/Y must be >= 0.")

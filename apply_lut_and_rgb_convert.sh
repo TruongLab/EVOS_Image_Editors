@@ -7,10 +7,13 @@ usage() {
 Usage: apply_lut_and_rgb_convert.sh [ROOT_DIR] [D3_COLOR]
 
 Recursively processes TIFF files under ROOT_DIR (default: .):
-  *d1.TIF -> red LUT (R=intensity, G=0, B=0)
-  *d2.TIF -> green LUT (R=0, G=intensity, B=0)
-  *d3.TIF -> user-selected LUT color (default: blue)
-  *d4.TIF -> RGB conversion only
+  d1–d4 single-channel exports: prefers *Plate_R_* (raw), else *Plate_D_* (display).
+  Skips *Plate_M_* (merged false-color). Legacy names without Plate_* still match.
+
+  d1 -> red LUT (R=intensity, G=0, B=0)
+  d2 -> green LUT (R=0, G=intensity, B=0)
+  d3 -> user-selected LUT color (default: blue)
+  d4 -> RGB conversion only
 
 D3_COLOR can be a named color:
   blue, yellow, cyan, far-red, magenta, red, green, white, orange
@@ -31,6 +34,21 @@ processed_d1=0
 processed_d2=0
 processed_d3=0
 processed_d4=0
+
+# Print null-separated paths for channel dN: Plate_R first, else Plate_D, else legacy *dN.tif without Plate_*.
+gather_channel_tifs() {
+  local root="$1"
+  local dn="$2"
+  if find "$root" -type f \( -iname "*plate_r_*${dn}.tif" -o -iname "*plate_r_*${dn}.tiff" \) ! -iname "*plate_m_*" -print -quit 2>/dev/null | grep -q .; then
+    find "$root" -type f \( -iname "*plate_r_*${dn}.tif" -o -iname "*plate_r_*${dn}.tiff" \) ! -iname "*plate_m_*" -print0 2>/dev/null
+    return 0
+  fi
+  if find "$root" -type f \( -iname "*plate_d_*${dn}.tif" -o -iname "*plate_d_*${dn}.tiff" \) ! -iname "*plate_m_*" -print -quit 2>/dev/null | grep -q .; then
+    find "$root" -type f \( -iname "*plate_d_*${dn}.tif" -o -iname "*plate_d_*${dn}.tiff" \) ! -iname "*plate_m_*" -print0 2>/dev/null
+    return 0
+  fi
+  find "$root" -type f \( -iname "*${dn}.tif" -o -iname "*${dn}.tiff" \) ! -iname "*plate_*" -print0 2>/dev/null
+}
 
 process_file() {
   local file_path="$1"
@@ -103,25 +121,25 @@ while IFS= read -r -d '' file; do
   process_file "$file" "d1" "$D3_COLOR"
   processed_d1=$((processed_d1 + 1))
   printf 'Processed d1: %s\n' "$file"
-done < <(find "$ROOT_DIR" -type f -name '*d1.TIF' -print0)
+done < <(gather_channel_tifs "$ROOT_DIR" "d1")
 
 while IFS= read -r -d '' file; do
   process_file "$file" "d2" "$D3_COLOR"
   processed_d2=$((processed_d2 + 1))
   printf 'Processed d2: %s\n' "$file"
-done < <(find "$ROOT_DIR" -type f -name '*d2.TIF' -print0)
+done < <(gather_channel_tifs "$ROOT_DIR" "d2")
 
 while IFS= read -r -d '' file; do
   process_file "$file" "d3" "$D3_COLOR"
   processed_d3=$((processed_d3 + 1))
   printf 'Processed d3 (%s): %s\n' "$D3_COLOR" "$file"
-done < <(find "$ROOT_DIR" -type f -name '*d3.TIF' -print0)
+done < <(gather_channel_tifs "$ROOT_DIR" "d3")
 
 while IFS= read -r -d '' file; do
   process_file "$file" "d4" "$D3_COLOR"
   processed_d4=$((processed_d4 + 1))
   printf 'Processed d4: %s\n' "$file"
-done < <(find "$ROOT_DIR" -type f -name '*d4.TIF' -print0)
+done < <(gather_channel_tifs "$ROOT_DIR" "d4")
 
 printf '\nDone.\n'
 printf 'd1 files processed (red LUT + RGB): %d\n' "$processed_d1"
